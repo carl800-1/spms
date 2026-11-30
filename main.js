@@ -37,7 +37,7 @@ function createWindow() {
     height: 820,
     minWidth: 1024,
     minHeight: 700,
-    title: '备件仓库管理系统 v3.0.8',
+    title: '备件仓库管理系统 v3.0.9',
     backgroundColor: '#f1f5f9',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -88,7 +88,7 @@ const handlers = {
   'db-setMeta': (e, p) => store.setMeta(p.key, p.value),
   'db-getLocationAudits': () => store.getLocationAudits(),
   'db-saveLocationAudit': (e, audit) => store.saveLocationAudit(audit),
-  /* 盘点单（v3.0.8）：建单快照 / 逐行录入 / 原子提交 / 作废 */
+  /* 盘点单（v3.0.9）：建单快照 / 逐行录入 / 原子提交 / 作废 */
   'stocktake-create': (e, p) => store.createStocktake(p && p.location, p && p.operator, p && p.note),
   'stocktake-actual': (e, p) => store.saveStocktakeActual(p.id, p.partId, p.quantity, p.operator),
   'stocktake-submit': (e, p) => store.submitStocktake(p.id, p.operator, p.reviewer),

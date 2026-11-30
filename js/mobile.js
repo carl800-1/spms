@@ -8,9 +8,50 @@
   'use strict';
 
   var TOKEN_KEY = 'spmsMobileToken';
-  var state = { token: '', type: 'out', part: null, staffs: [], stkDoc: null };
+  /* v3.0.9：把「当前扫码结果 / 待检索关键字 / 当前单据」镜像到 sessionStorage。
+   * PDA 熄屏久了 Android WebView 可能回收进程，回前台等于页面重载——内存态全丢，
+   * 只有从 session 恢复才能做到「不用手动刷新也能看到上一次的扫码结果」。 */
+  var SESSION_KEY = 'spmsMobileSession';
+  var state = {
+    token: '', type: 'out', part: null, staffs: [], stkDoc: null,
+    pendingKw: '',            /* 检索已发起但未成功渲染的关键字：回前台重试 */
+    searchResults: null,      /* 多结果列表：回前台重绘，避免只剩「等待扫码…」 */
+    stkDocId: 0               /* 盘点单 id：页面重载后按 id 重新拉取 */
+  };
+  var composing = false;      /* IME 组合状态（模块级，回前台可强制收尾） */
+  var composingTimer = null;  /* 组合悬挂看门狗 */
+  var lastRestoreAt = 0;      /* 可见性恢复去重：visibilitychange + pageshow 可能同帧到达 */
+  var lastScanAt = 0;         /* 全局兜底与 input 流的去重窗口 */
+  var lastScanCode = '';      /* 最近一次处理过的码，防止同一码被两条路径重复检索 */
 
   var $ = function (id) { return document.getElementById(id); };
+
+  /* ---------------- 会话状态镜像（P1） ---------------- */
+  function saveSession() {
+    try {
+      sessionStorage.setItem(SESSION_KEY, JSON.stringify({
+        type: state.type,
+        part: state.part || null,
+        pendingKw: state.pendingKw || '',
+        searchResults: state.searchResults || null,
+        stkDocId: (state.stkDoc && state.stkDoc.id) || state.stkDocId || 0
+      }));
+    } catch (e) { /* session 不可用不影响主流程 */ }
+  }
+  function restoreSession() {
+    try {
+      var raw = sessionStorage.getItem(SESSION_KEY);
+      if (!raw) return;
+      var s = JSON.parse(raw);
+      if (!s || typeof s !== 'object') return;
+      state.pendingKw = s.pendingKw || '';
+      state.searchResults = s.searchResults || null;
+      state.stkDocId = Number(s.stkDocId) || 0;
+      if (s.type) state.type = s.type;
+      if (s.part) state.part = s.part;
+      /* 类型 / 单据需要走渲染函数才能生效，放在 boot 之后由调用方触发 */
+    } catch (e) { /* 坏数据直接忽略 */ }
+  }
 
   var toastTimer = null;
   function toast(msg, type) {
@@ -103,6 +144,9 @@
   /* ---------------- 备件卡片 ---------------- */
   function showPart(p) {
     state.part = p;
+    state.pendingKw = '';
+    state.searchResults = null;
+    saveSession();
     $('pName').textContent = p.name || '—';
     $('pCode').textContent = p.code || '—';
     $('pSpec').textContent = [p.spec, p.location ? '库位 ' + p.location : ''].filter(Boolean).join(' · ') || '—';
@@ -117,6 +161,9 @@
   }
   function clearPart() {
     state.part = null;
+    state.pendingKw = '';
+    state.searchResults = null;
+    saveSession();
     $('card').hidden = true;
     $('empty').hidden = false;
     $('results').hidden = true;
@@ -124,6 +171,10 @@
   }
 
   function showResults(list) {
+    state.part = null;
+    state.pendingKw = '';
+    state.searchResults = list;
+    saveSession();
     var box = $('results');
     box.innerHTML = '<div class="results-title">匹配到 ' + list.length + ' 个备品，请点选</div>' +
       list.map(function (p, i) {
@@ -150,17 +201,32 @@
 
   /* ---------------- 检索 ---------------- */
   var searchTimer = null;
-  function search() {
+  function search(skipDup) {
+    clearTimeout(searchTimer);
     var kw = $('scan').value.trim();
     if (!kw) { clearPart(); hint('', ''); return; }
+    /* 去重：同一码在 800ms 内已被另一条路径检索过就不再重复请求。
+     * 回前台补偿传 skipDup=true 强制重试，不受此窗口限制。 */
+    var st = Date.now();
+    if (!skipDup && kw === lastScanCode && st - lastScanAt < 800) return;
+    lastScanCode = kw; lastScanAt = st;
+    /* 发起检索即记 pending：只要没有成功渲染出卡片/列表，回前台就要自动重试 */
+    state.pendingKw = kw;
+    saveSession();
     api('/api/search?kw=' + encodeURIComponent(kw)).then(function (j) {
       if (j._status === 401) return requireLogin();
-      if (!j.ok) { hint(j.error || '检索失败', 'err'); return; }
-      if (!j.list.length) { clearPart(); hint('未找到匹配「' + kw + '」的备品', 'err'); return; }
+      if (!j.ok) { hint(j.error || '检索失败', 'err'); return; }  /* 保留 pending，回前台重试 */
+      if (!j.list.length) {
+        clearPart();                                              /* 明确「查无此件」也是终态，清 pending */
+        hint('未找到匹配「' + kw + '」的备品', 'err');
+        return;
+      }
       if (j.list.length === 1) { showPart(j.list[0]); return; }
       showResults(j.list);
       hint('匹配到 ' + j.list.length + ' 个备品，请点选', '');
-    }).catch(function (e) { hint(e.message, 'err'); });
+    }).catch(function (e) {
+      hint(e.message, 'err');                                     /* 网络失败保留 pending，回前台重试 */
+    });
   }
 
   /* ---------------- 提交 ---------------- */
@@ -301,6 +367,7 @@
   /* ---------------- 视图 ---------------- */
   function setType(type) {
     state.type = type;
+    saveSession();
     Array.prototype.forEach.call(document.querySelectorAll('.tab'), function (b) {
       b.classList.toggle('active', b.getAttribute('data-type') === type);
     });
@@ -376,6 +443,8 @@
       if (j._status === 401) return requireLogin();
       if (!j.ok) { toast(j.error || '建单失败', 'err'); return; }
       state.stkDoc = j.doc;
+      state.stkDocId = j.doc.id;
+      saveSession();
       showStkRun();
       toast('已建单 ' + j.doc.no + '，共 ' + j.doc.lines.length + ' 项', 'ok');
     }).catch(function (e) { btn.disabled = false; toast(e.message, 'err'); });
@@ -391,6 +460,8 @@
       if (j._status === 401) return requireLogin();
       if (!j.ok) { toast(j.error || '打开盘点单失败', 'err'); return; }
       state.stkDoc = j.doc;
+      state.stkDocId = j.doc.id;
+      saveSession();
       if (state.type !== 'stocktake') setType('stocktake');
       else showStkRun();
     }).catch(function (e) { toast(e.message, 'err'); });
@@ -495,11 +566,78 @@
       if (j._status === 401) return requireLogin();
       if (!j.ok) { toast(j.error || '提交失败', 'err'); return; }
       state.stkDoc = null;
+      state.stkDocId = 0;
+      saveSession();
       $('stkRun').hidden = true;
       $('stkSetup').hidden = false;
       loadStocktakeList();
       toast(j.no + ' 已提交：盈 ' + j.summary.plus + ' / 亏 ' + j.summary.minus, 'ok');
     }).catch(function (e) { btn.disabled = false; toast(e.message, 'err'); });
+  }
+
+  /* ============================================================
+   * v3.0.9 回前台补偿（P0 + P1）
+   * 熄屏/切后台回来时，以下几件事都可能已经损坏：
+   *   - 600ms 防抖定时器被后台节流丢弃（码已键入但从未检索）
+   *   - 检索 fetch 被 WebView 取消（保留 pendingKw 以便重试）
+   *   - IME compositionend 丢失导致 composing 永久为 true
+   *   - WebView 进程被回收，页面重载、内存态全丢（session 镜像恢复）
+   * 统一在此收口，visibilitychange 与 pageshow 共用，并做时间窗去重。
+   * ============================================================ */
+  function restoreOnVisible(force) {
+    if ($('app').hidden) return;
+    var now = Date.now();
+    if (!force && now - lastRestoreAt < 300) return;
+    lastRestoreAt = now;
+
+    /* 1) 自愈悬挂的 IME 组合状态 */
+    composing = false;
+    clearTimeout(composingTimer);
+    composingTimer = null;
+
+    /* 2) 视图类型与 DOM 对齐（页面重载时 state.type 来自 session） */
+    setType(state.type);
+
+    if (state.type === 'stocktake') {
+      /* 3) 盘点模式：进程回收后按 id 重新拉取单据；否则重绘明细并重试扫码定位 */
+      if (!state.stkDoc && state.stkDocId) {
+        api('/api/stocktake/get?id=' + state.stkDocId).then(function (j) {
+          if (j._status === 401) return requireLogin();
+          if (j.ok && j.doc) {
+            state.stkDoc = j.doc;
+            showStkRun();
+            saveSession();
+          } else { state.stkDocId = 0; saveSession(); }
+        }).catch(function () { /* 下次回前台再试 */ });
+      } else if (state.stkDoc) {
+        renderStkLines();
+        var skw = $('stkScan') && $('stkScan').value.trim();
+        if (skw) stkScanCode();
+      }
+      return;
+    }
+
+    /* 4) 出入库模式：防抖定时器可能已丢，直接按当前输入框内容重新检索 */
+    clearTimeout(searchTimer);
+    var kw = $('scan') && $('scan').value.trim();
+    if (kw) {
+      search(true);                             /* 强制重试：防抖定时器已丢，且不去重 */
+      return;
+    }
+    /* 输入框被清空但上次检索未完成：回填 pending 关键字重试 */
+    if (state.pendingKw) {
+      $('scan').value = state.pendingKw;
+      search(true);
+      return;
+    }
+    /* 结果已经拿到但 DOM 被重置：按内存/session 状态重绘 */
+    if (state.part && $('card') && $('card').hidden) {
+      showPart(state.part);
+      return;
+    }
+    if (state.searchResults && $('results') && $('results').hidden) {
+      showResults(state.searchResults);
+    }
   }
 
   function boot() {
@@ -520,16 +658,35 @@
     /* 输入法(IME)保护：PDA 的 Android 浏览器若激活中文输入法，扫码枪键入的
      * 内容会先进组合输入状态，此时 input.value 为空 / 不完整，600ms 防抖触发
      * 检索时会拿到空关键字 → 界面静默恢复「等待扫码…」，看起来像「扫不出」。
-     * 组合期间跳过检索，组合结束（扫码内容真正上屏）后立即检索一次。 */
-    var composing = false;
-    $('scan').addEventListener('compositionstart', function () { composing = true; });
-    $('scan').addEventListener('compositionend', function () {
+     * v3.0.9：组合状态改为模块级，并加 2s 看门狗——熄屏/切后台时 compositionend
+     * 可能永远不派发，composing 永久为 true 会让 input 与全局兜底双重失效，
+     * 以前只能刷新页面恢复；现在超时自动收尾并触发检索。 */
+    function endCompose() {
+      if (!composing) return;
       composing = false;
+      clearTimeout(composingTimer);
+      composingTimer = null;
       clearTimeout(searchTimer);
       searchTimer = setTimeout(search, 80);
+    }
+    $('scan').addEventListener('compositionstart', function () {
+      composing = true;
+      clearTimeout(composingTimer);
+      composingTimer = setTimeout(function () {
+        if (!composing) return;
+        composing = false;
+        composingTimer = null;
+        if ($('scan').value.trim()) { clearTimeout(searchTimer); search(); }
+      }, 2000);
     });
+    $('scan').addEventListener('compositionend', endCompose);
     $('scan').addEventListener('keydown', function (e) {
-      if (e.key === 'Enter') { e.preventDefault(); clearTimeout(searchTimer); search(); }
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        if (composing) return;                 /* 组合悬挂时交给全局兜底接管 */
+        clearTimeout(searchTimer);
+        search();
+      }
     });
     $('scan').addEventListener('input', function () {
       if (composing) return;
@@ -558,8 +715,12 @@
     document.addEventListener('keydown', function (e) {
       if ($('app').hidden) return;                       /* 未登录不处理 */
       var t = e.target;
-      if (t === $('scan')) return;                       /* 焦点在扫码框走原有 input 流 */
-      if (t && t !== document.body && /INPUT|TEXTAREA|SELECT/.test(t.tagName)) return;
+      var isScanBox = (t === $('scan') || (t && t.id === 'stkScan'));
+      if (t && t !== document.body && /INPUT|TEXTAREA|SELECT/.test(t.tagName)) {
+        /* v3.0.9：焦点在扫码框时原由 input 流处理；但 composing 悬挂会让 input
+         * 被永久跳过（场景 F），此时必须由全局兜底接管，否则双重拦截。 */
+        if (!isScanBox || !composing) return;
+      }
       var now = Date.now();
       if (now - scanLastT > 200) scanBuf = '';           /* 键间隔过大：重新累计 */
       scanLastT = now;
@@ -606,6 +767,8 @@
     if ($('stkSubmit')) $('stkSubmit').onclick = submitStocktake;
     if ($('stkBack')) $('stkBack').onclick = function () {
       state.stkDoc = null;
+      state.stkDocId = 0;
+      saveSession();
       $('stkRun').hidden = true;
       $('stkSetup').hidden = false;
       loadStocktakeList();
@@ -638,6 +801,7 @@
     document.addEventListener('visibilitychange', function () {
       if (document.visibilityState === 'visible' && !$('app').hidden) {
         ping();
+        restoreOnVisible();
         /* 从后台回到前台时把当前模式的扫码框拉回焦点，避免第一次扫码没反应 */
         setTimeout(function () {
           var el = state.type === 'stocktake'
@@ -647,12 +811,18 @@
         }, 200);
       }
     });
+    /* bfcache 恢复 / WebView 进程回收后重载：pageshow 是 visibilitychange 之外
+     * 唯一可靠的「页面又活了」信号。两条事件可能同帧到达，restoreOnVisible 内去重。 */
+    window.addEventListener('pageshow', function () {
+      if (!$('app').hidden) restoreOnVisible();
+    });
   }
 
   /* ---------------- 启动 ---------------- */
   function start() {
     bind();
     state.token = localStorage.getItem(TOKEN_KEY) || '';
+    restoreSession();                              /* v3.0.9：进程回收重载后恢复内存态 */
     ping().then(function (j) {
       if (!j || !j.ok) { showLogin(''); return; }
       if (!state.token) { showLogin(''); return; }
@@ -661,6 +831,7 @@
         if (r._status === 401) { showLogin('登录已失效，请重新输入 PIN'); return; }
         hideLogin();
         boot();
+        restoreOnVisible(true);                    /* 恢复扫码卡片 / 多结果列表 / 盘点单 */
       });
     });
   }

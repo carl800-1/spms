@@ -52,7 +52,7 @@ const storage = { store: { spmsMobileToken: 'test-token-123' }, getItem(k) { ret
 let searchCalls = [];
 const sandbox = {
   document: doc,
-  window: {},
+  window: { addEventListener() {}, confirm() { return true; } },
   localStorage: storage,
   sessionStorage: { store: {}, getItem(k) { return this.store[k] || null; }, setItem(k, v) { this.store[k] = v; }, removeItem(k) { delete this.store[k]; } },
   setInterval() { return 1; }, clearInterval() {},
@@ -68,6 +68,8 @@ const sandbox = {
     return Promise.resolve({ json() { return Promise.resolve(body); }, status: 200 });
   },
 };
+sandbox.addEventListener = function () {};
+sandbox.confirm = function () { return true; };
 sandbox.window = sandbox;
 vm.createContext(sandbox);
 vm.runInContext(fs.readFileSync(path.join(__dirname, 'js', 'mobile.js'), 'utf-8'), sandbox);

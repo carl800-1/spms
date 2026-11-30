@@ -541,6 +541,11 @@
         <div class="about-scroll">
           ${mb}
           <h3 class="about-h">变更日记</h3>
+          <h4 class="about-ver">v3.0.9</h4>
+          <ul class="about-list">
+            <li><strong>【修复】PDA 扫码后熄屏/切后台再回前台，扫码结果不显示</strong>：以前需手动刷新网页才恢复。根因是回前台链路有四处断点——扫码防抖定时器被后台节流丢弃、检索请求被 WebView 取消后无重试、IME 组合结束事件丢失导致输入与全局兜底双重拦截、只监听 visibilitychange 缺 pageshow（bfcache 恢复）。本版统一收口：<strong>回前台补偿</strong>（清悬挂组合状态、立即重放检索、未完成任务按 pending 关键字重试、结果卡片与多结果列表按状态重绘）、<strong>会话镜像</strong>（扫码结果 / 待检索关键字 / 盘点单写入 sessionStorage，WebView 进程回收重载后自动恢复）、<strong>IME 看门狗</strong>（组合悬挂 2s 自动收尾）、全局扫码兜底在组合悬挂时接管扫码框，并对同码双路径检索去重。</li>
+            <li>版本号升级至 <strong>3.0.9</strong>。</li>
+          </ul>
           <h4 class="about-ver">v3.0.8</h4>
           <ul class="about-list">
             <li><strong>【新增】备件盘点模块（盘点单）</strong>：侧边栏新增「🧮 备件盘点」，按库位建单时冻结系统库存快照，逐行录入实盘数（手输 / 扫码 / CSV 导回），差异实时标红绿；经复核确认后才批量校正库存并写盘点流水，盘点单归档只读、可打印（含签字栏）。桌面客户端、电脑网页版与 PDA 共用同一张单，可跨端续盘。</li>
