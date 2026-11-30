@@ -33,14 +33,15 @@
     <nav class="tabs">
       <button class="tab active" data-type="out">出库</button>
       <button class="tab" data-type="in">入库</button>
+      <button class="tab" data-type="stocktake">盘点</button>
     </nav>
 
-    <section class="scan-wrap">
+    <section class="scan-wrap tx-only">
       <input id="scan" class="scan" placeholder="扫码 / 输入编号或名称" autocomplete="off" autocapitalize="off" spellcheck="false" />
       <div id="scanHint" class="scan-hint">扫码枪扫一下自动检索，回车也可查询</div>
     </section>
 
-    <section id="card" class="card" hidden>
+    <section id="card" class="card tx-only" hidden>
       <div class="card-head">
         <span id="pName" class="card-name">—</span>
         <span id="pCode" class="card-code">—</span>
@@ -58,10 +59,10 @@
       </div>
     </section>
 
-    <section id="results" class="results" hidden></section>
-    <div id="empty" class="empty">等待扫码…</div>
+    <section id="results" class="results tx-only" hidden></section>
+    <div id="empty" class="empty tx-only">等待扫码…</div>
 
-    <section class="form">
+    <section class="form tx-only">
       <div class="row">
         <div class="field field-qty">
           <label>数量</label>
@@ -84,11 +85,38 @@
       </div>
     </section>
 
-    <div class="submit-bar">
+    <div class="submit-bar tx-only">
       <button id="submit" class="btn-primary" disabled>确认出库</button>
     </div>
 
-    <section class="recent">
+    <!-- 盘点（v3.0.8）：与桌面共用同一张盘点单，扫码逐件录入实盘数 -->
+    <section id="stkView" class="stk-view" hidden>
+      <div id="stkSetup">
+        <div class="field">
+          <label>盘点库位</label>
+          <select id="stkLoc"></select>
+        </div>
+        <div class="field">
+          <label>盘点人</label>
+          <input id="stkOp" class="stk-op" placeholder="姓名或工号" autocomplete="off" />
+        </div>
+        <button id="stkStart" class="btn-primary">开始盘点</button>
+        <div class="stk-list-title">进行中的盘点单</div>
+        <div id="stkList" class="stk-list"></div>
+      </div>
+      <div id="stkRun" hidden>
+        <div class="stk-head"><span id="stkNo">—</span><span id="stkProgress">0 / 0</span></div>
+        <input id="stkScan" class="scan" placeholder="扫码 / 输入编号定位备品" autocomplete="off" autocapitalize="off" spellcheck="false" />
+        <div id="stkHint" class="scan-hint">扫到码后会自动定位到对应备品，输入实盘数即可</div>
+        <div id="stkLines" class="stk-lines"></div>
+        <div class="submit-bar">
+          <button id="stkSubmit" class="btn-primary">提交盘点</button>
+        </div>
+        <button id="stkBack" class="btn-ghost">← 返回盘点单列表</button>
+      </div>
+    </section>
+
+    <section class="recent tx-only">
       <div class="recent-title">最近记录</div>
       <div id="recentList" class="recent-list"></div>
     </section>
@@ -96,6 +124,7 @@
 
   <div id="toast" class="toast" hidden></div>
 
+  <script src="js/scan-core.js"></script>
   <script src="js/mobile.js"></script>
 </body>
 </html>

@@ -51,7 +51,10 @@ const DESKTOP_ONLY_APIS = new Set([
   '/api/desktop-status', '/api/sys-info', '/api/mobile-set-pin', '/api/mobile-restart'
 ]);
 const PDA_ONLY_APIS = new Set([
-  '/api/part', '/api/search', '/api/operators', '/api/staffs', '/api/recent', '/api/tx'
+  '/api/part', '/api/search', '/api/operators', '/api/staffs', '/api/recent', '/api/tx',
+  /* v3.0.8 盘点：PDA 可建单/续盘/录入/提交，网页版令牌仍只能走 /api/invoke */
+  '/api/locations', '/api/stocktake/start', '/api/stocktake/list',
+  '/api/stocktake/get', '/api/stocktake/actual', '/api/stocktake/submit'
 ]);
 
 const STATIC_FILES = {
@@ -248,6 +251,24 @@ function handleTx(body) {
   return { txId: txId, operator: operator, operatorNo: who.no || '', part: publicPart(fresh) };
 }
 
+/* PDA 写操作后：数据版本 +1（电脑网页版轮询刷新）+ 通知桌面窗口 */
+function notifyMobileWrite(info) {
+  dataRevision++;
+  if (typeof cfg.onChange === 'function') {
+    try { cfg.onChange(Object.assign({ source: 'mobile' }, info || {})); } catch (e) { /* 通知失败不影响结果 */ }
+  }
+}
+/* 盘点单摘要（列表用，不传整单明细，减少 PDA 流量） */
+function stocktakeBrief(s) {
+  const lines = s.lines || [];
+  return {
+    id: s.id, no: s.no, location: s.location, operator: s.operator || '',
+    status: s.status, createdAt: s.createdAt || 0, submittedAt: s.submittedAt || 0,
+    total: lines.length, counted: lines.filter((l) => l.actual != null).length,
+    summary: s.summary || null
+  };
+}
+
 /* ============================================================
  * 电脑网页版：IPC channel → store.js 分发器（v3.0.5）
  * 与 main.js 的 handlers 一一对应，保证浏览器端与 exe 口径完全一致。
@@ -255,7 +276,8 @@ function handleTx(body) {
  * ============================================================ */
 const WRITE_CHANNELS = new Set([
   'db-add', 'db-put', 'db-del', 'db-clear', 'db-setMeta',
-  'db-addTransaction', 'db-addPart', 'db-updatePart', 'db-saveLocationAudit'
+  'db-addTransaction', 'db-addPart', 'db-updatePart', 'db-saveLocationAudit',
+  'stocktake-create', 'stocktake-actual', 'stocktake-submit', 'stocktake-void'
 ]);
 function unsupported(what) { return { __unsupported: true, error: '网页版不支持' + what + '，请在客户端使用' }; }
 function invokeStore(channel, p) {
@@ -281,6 +303,11 @@ function invokeStore(channel, p) {
     case 'db-setMeta': return store.setMeta(p.key, p.value);
     case 'db-getLocationAudits': return store.getLocationAudits();
     case 'db-saveLocationAudit': return store.saveLocationAudit(p);
+    /* 盘点单（v3.0.8）：与桌面 exe 走同一份 store.js 原子实现 */
+    case 'stocktake-create': return store.createStocktake(p && p.location, p && p.operator, p && p.note);
+    case 'stocktake-actual': return store.saveStocktakeActual(p.id, p.partId, p.quantity, p.operator);
+    case 'stocktake-submit': return store.submitStocktake(p.id, p.operator, p.reviewer);
+    case 'stocktake-void': return store.voidStocktake(p.id, p.operator);
     /* Electron 专属：浏览器已有降级 */
     case 'pick-spreadsheet': return unsupported('系统文件选择框');
     case 'print-labels': return unsupported('系统打印（请用浏览器打印）');
@@ -464,6 +491,73 @@ async function handle(req, res) {
         try { cfg.onChange({ source: 'mobile', type: body.type }); } catch (e) { /* 通知失败不影响结果 */ }
       }
       json(res, 200, { ok: true, txId: result.txId, operator: result.operator, operatorNo: result.operatorNo, part: result.part });
+      return;
+    }
+
+    /* ============================================================
+     * PDA 盘点（v3.0.8）：建单快照 → 逐行录入 → 提交校正。
+     * 与桌面共用 store.js，同一张单两端都能续盘；写操作整单落盘。
+     * ============================================================ */
+    if (pathname === '/api/locations' && req.method === 'GET') {
+      const map = {};
+      store.getAll('parts').forEach((p) => {
+        const k = p.location || '（未分配）';
+        map[k] = (map[k] || 0) + 1;
+      });
+      const list = Object.keys(map)
+        .sort((a, b) => String(a).localeCompare(String(b), 'zh-Hans-CN', { numeric: true }))
+        .map((k) => ({ location: k, count: map[k] }));
+      json(res, 200, { ok: true, list: list });
+      return;
+    }
+    if (pathname === '/api/stocktake/start' && req.method === 'POST') {
+      let body;
+      try { body = await readBody(req); } catch (e) { json(res, 400, { ok: false, error: e.message }); return; }
+      try {
+        const doc = store.createStocktake(body.location, body.operator, body.note);
+        notifyMobileWrite({ type: 'stocktake', action: 'start', no: doc.no });
+        json(res, 200, { ok: true, doc: doc });
+      } catch (e) { json(res, e.status || 400, { ok: false, error: e.message }); }
+      return;
+    }
+    if (pathname === '/api/stocktake/list' && req.method === 'GET') {
+      const list = store.getAll('stocktakes').slice()
+        .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+        .map(stocktakeBrief);
+      json(res, 200, { ok: true, list: list });
+      return;
+    }
+    if (pathname === '/api/stocktake/get' && req.method === 'GET') {
+      const doc = store.getStocktake(u.searchParams.get('id'));
+      if (!doc) { json(res, 404, { ok: false, error: '盘点单不存在' }); return; }
+      json(res, 200, { ok: true, doc: doc });
+      return;
+    }
+    if (pathname === '/api/stocktake/actual' && req.method === 'POST') {
+      let body;
+      try { body = await readBody(req); } catch (e) { json(res, 400, { ok: false, error: e.message }); return; }
+      try {
+        let partId = Number(body.partId);
+        if (!partId) {
+          const code = String(body.code || '').trim();
+          const hit = ScanCore.findPart(store.getAll('parts'), code);
+          if (!hit) throw Object.assign(new Error('未找到备品 ' + code), { status: 404 });
+          partId = hit.id;
+        }
+        const result = store.saveStocktakeActual(body.id, partId, body.quantity, body.operator);
+        notifyMobileWrite({ type: 'stocktake', action: 'actual', no: result.no });
+        json(res, 200, Object.assign({ ok: true }, result));
+      } catch (e) { json(res, e.status || 400, { ok: false, error: e.message }); }
+      return;
+    }
+    if (pathname === '/api/stocktake/submit' && req.method === 'POST') {
+      let body;
+      try { body = await readBody(req); } catch (e) { json(res, 400, { ok: false, error: e.message }); return; }
+      try {
+        const result = store.submitStocktake(body.id, body.operator, body.reviewer);
+        notifyMobileWrite({ type: 'stocktake', action: 'submit', no: result.no });
+        json(res, 200, result);
+      } catch (e) { json(res, e.status || 400, { ok: false, error: e.message }); }
       return;
     }
 

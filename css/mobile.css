@@ -147,3 +147,47 @@ button { border: none; }
   font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
 }
 .op-hint[hidden] { display: none; }
+
+/* ============================================================
+ * 盘点（v3.0.8）：与出入库同风格，单列大触控区
+ * ============================================================ */
+body.mode-stocktake .tx-only { display: none !important; }
+.stk-view { padding: 14px 16px 0; }
+.stk-view[hidden], #stkRun[hidden] { display: none; }
+.stk-view label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 5px; }
+.stk-view select, .stk-op, .stk-line .sl-qty {
+  width: 100%; height: 46px; font-size: 16px; border: 1px solid var(--line);
+  border-radius: 8px; background: #fff; color: var(--text); padding: 0 10px;
+}
+.stk-op { margin-bottom: 10px; }
+.stk-view .scan { width: 100%; }
+.stk-list-title { font-size: 13px; color: var(--muted); margin: 18px 0 8px; }
+.stk-list { display: flex; flex-direction: column; gap: 8px; }
+.stk-item {
+  background: #fff; border: 1px solid var(--line); border-radius: 10px;
+  padding: 12px; display: flex; justify-content: space-between; align-items: center; gap: 12px;
+}
+.stk-item .stk-sub { font-size: 12px; color: var(--muted); margin-top: 3px; }
+.stk-head { display: flex; justify-content: space-between; font-size: 13px; color: var(--muted); margin: 14px 0 8px; }
+.stk-lines { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+.stk-line {
+  background: #fff; border: 1px solid var(--line); border-radius: 10px;
+  padding: 12px; scroll-margin-top: 156px;
+}
+.stk-line.focus { border-color: var(--blue); box-shadow: 0 0 0 2px rgba(24,95,165,.18); }
+.stk-line .sl-top { display: flex; justify-content: space-between; gap: 8px; font-weight: 600; }
+.stk-line .sl-sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+.stk-line .sl-row { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
+.stk-line .sl-qty { width: 110px; height: 44px; text-align: center; flex: 0 0 110px; }
+.stk-line .sl-sys { font-size: 13px; color: var(--muted); white-space: nowrap; }
+.stk-line .sl-diff { font-weight: 700; margin-left: auto; white-space: nowrap; }
+.stk-line .sl-diff.plus { color: var(--ok); }
+.stk-line .sl-diff.minus { color: var(--danger); }
+.stk-line button.sl-save {
+  height: 44px; padding: 0 16px; border: none; border-radius: 8px;
+  background: var(--blue); color: #fff; font-size: 15px;
+}
+.btn-ghost {
+  width: 100%; min-height: 48px; margin: 12px 0 6px; border: 1px solid var(--line);
+  border-radius: 10px; background: #fff; color: var(--muted); font-size: 15px;
+}

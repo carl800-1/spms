@@ -191,6 +191,52 @@ function request(port, method, pathName, body, token) {
   const p1001 = saved.parts.find((p) => p.code === '1001');
   eq('库存已落盘', p1001.stock, 15);
 
+  /* ---- PDA 盘点接口（v3.0.8） ---- */
+  srv.setPin('1234');
+  r = await request(port, 'POST', '/api/login', { pin: '1234' });
+  const pdaToken = r.json.token;
+
+  r = await request(port, 'GET', '/api/locations', null, pdaToken);
+  eq('PDA 可查库位列表', r.status, 200);
+  ok('库位列表含件数', r.json.list.some((x) => x.location === 'A1-03-02' && x.count >= 1), JSON.stringify(r.json.list));
+
+  r = await request(port, 'POST', '/api/login', { pin: '1234', scope: 'desktop' });
+  const deskToken = r.json.token;
+  r = await request(port, 'GET', '/api/locations', null, deskToken);
+  eq('网页版令牌不能访问 PDA 库位接口', r.status, 403);
+  r = await request(port, 'POST', '/api/stocktake/start', { location: 'A1-03-02', operator: '张三' }, deskToken);
+  eq('网页版令牌不能建盘点单', r.status, 403);
+
+  r = await request(port, 'POST', '/api/stocktake/start', { location: 'A1-03-02', operator: '张三' }, pdaToken);
+  eq('PDA 建单成功', r.status, 200);
+  const stk = r.json.doc;
+  eq('建单快照冻结库存', stk.lines[0].systemStock, 15);
+  eq('单据初始进行中', stk.status, 'doing');
+
+  r = await request(port, 'GET', '/api/stocktake/list', null, pdaToken);
+  eq('PDA 可查盘点单列表', r.status, 200);
+  ok('列表含新建单', r.json.list.some((d) => d.id === stk.id && d.status === 'doing'));
+
+  r = await request(port, 'GET', '/api/stocktake/get?id=' + stk.id, null, pdaToken);
+  eq('PDA 可读取单据明细', r.json.doc.lines.length, 1);
+
+  r = await request(port, 'POST', '/api/stocktake/actual', {
+    id: stk.id, code: 'SPMS1|1001', quantity: 14, operator: '张三'
+  }, pdaToken);
+  eq('扫码录实盘成功（自动剥二维码前缀）', r.status, 200);
+  eq('录入阶段不校正库存', store.getAll('parts').find((p) => p.code === '1001').stock, 15);
+  eq('录入后差异为 -1', r.json.line.diff, -1);
+
+  r = await request(port, 'POST', '/api/stocktake/submit', { id: stk.id, operator: '张三', reviewer: '李四' }, pdaToken);
+  eq('PDA 提交盘点成功', r.status, 200);
+  eq('提交后校正库存为 14', store.getAll('parts').find((p) => p.code === '1001').stock, 14);
+  ok('check 流水带盘点单 id', store.getAll('transactions').some((t) => t.type === 'check' && t.stocktakeId === stk.id));
+
+  r = await request(port, 'POST', '/api/stocktake/submit', { id: stk.id }, pdaToken);
+  eq('重复提交被拒', r.status, 409);
+  r = await request(port, 'GET', '/api/unknown', null, pdaToken);
+  eq('未知接口仍返回 404', r.status, 404);
+
   srv.stop();
   try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (e) { /* ignore */ }
 

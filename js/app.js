@@ -102,12 +102,13 @@
   });
 
   /* ---------------- 全局状态 ---------------- */
-  const state = { view: 'dashboard', parts: [], transactions: [], locFilter: '', scanResolve: null, qrPart: null, operators: [], staffs: [], customCategories: [], customUnits: [], stSelectedId: 0, qySelectedId: 0, qyQuery: '', locationAudits: [] };
+  const state = { view: 'dashboard', parts: [], transactions: [], locFilter: '', scanResolve: null, qrPart: null, operators: [], staffs: [], customCategories: [], customUnits: [], stSelectedId: 0, qySelectedId: 0, qyQuery: '', locationAudits: [], stocktakes: [], stkDocId: 0, stkOp: '', stkFilter: 'doing' };
 
   /* ---------------- 数据加载 ---------------- */
   async function reloadAll() {
     state.parts = await DB.getAll('parts');
     state.transactions = await DB.getAll('transactions');
+    state.stocktakes = await DB.getAll('stocktakes');
   }
 
   /* ---------------- 库存状态 ---------------- */
@@ -187,12 +188,12 @@
    * ============================================================ */
   const VIEW_TITLES = {
     dashboard: '仪表盘', parts: '备品管理', inbound: '入库管理', outbound: '出库管理',
-    query: '备件查询', location: '库位管理', records: '记录查询', data: '数据备份与恢复',
+    query: '备件查询', stocktake: '备件盘点', location: '库位管理', records: '记录查询', data: '数据备份与恢复',
     settings: '系统设置'
   };
   const RENDERERS = {
     dashboard: renderDashboard, parts: renderParts, inbound: renderInbound,
-    outbound: renderOutbound, query: renderQuery, location: renderLocation,
+    outbound: renderOutbound, query: renderQuery, stocktake: renderStocktake, location: renderLocation,
     records: renderRecords, data: renderData, settings: renderSettings
   };
 
@@ -540,6 +541,13 @@
         <div class="about-scroll">
           ${mb}
           <h3 class="about-h">变更日记</h3>
+          <h4 class="about-ver">v3.0.8</h4>
+          <ul class="about-list">
+            <li><strong>【新增】备件盘点模块（盘点单）</strong>：侧边栏新增「🧮 备件盘点」，按库位建单时冻结系统库存快照，逐行录入实盘数（手输 / 扫码 / CSV 导回），差异实时标红绿；经复核确认后才批量校正库存并写盘点流水，盘点单归档只读、可打印（含签字栏）。桌面客户端、电脑网页版与 PDA 共用同一张单，可跨端续盘。</li>
+            <li><strong>【新增】PDA 扫码盘点</strong>：移动端新增「盘点」标签，扫码自动定位到明细行并聚焦实盘数输入，每次录入即时落盘；沿用 v3.0.7 的全局扫码监听，熄屏再点亮后扫码同样可用。PDA 令牌只能建单 / 录入 / 提交，电脑网页版令牌无权访问 PDA 盘点接口。</li>
+            <li><strong>【新增】盘点追溯</strong>：每条差异行写入一条 <code>check</code> 流水（带盘点单号 / 单 ID），记录查询可按「盘点」类型筛选；盘点表支持导出 CSV 模板、线下填实盘数后导回。</li>
+            <li>版本号升级至 <strong>3.0.8</strong>。</li>
+          </ul>
           <h4 class="about-ver">v3.0.7</h4>
           <ul class="about-list">
             <li><strong>【修复】PDA 熄屏再点亮后扫码无反应（v3.0.6 修复的残留场景）</strong>：现场实测熄屏后重新点亮再扫码仍偶发无反应——亮屏瞬间浏览器焦点时序不可靠，单次自动聚焦会被系统夺回。本版增加两层<strong>不依赖焦点的兜底</strong>：① <strong>全局扫码监听</strong>——扫码枪为高速键入（键间隔 &lt;30ms，人工打字做不到），在页面级捕获「高速连续字符+回车」特征序列，无论焦点丢在哪儿都组装出码内容并检索，结果回填扫码框可见可追溯；② <strong>周期焦点保活</strong>——每 2.5s 巡检一次，焦点不在任何输入控件时自动拉回扫码框。配合 v3.0.6 的失焦自愈与输入法保护，扫码不再依赖输入框焦点。</li>
@@ -2808,6 +2816,298 @@
       });
     }
   }
+
+  /* ============================================================
+   * 备件盘点（v3.0.8）—— 盘点单
+   * 建单冻结库位库存快照；录入只改单据明细；提交才校正 parts.stock
+   * 并逐差异行写 check 流水（带 stocktakeId 可追溯）。
+   * ============================================================ */
+  function stkDoc() { return state.stocktakes.find((d) => d.id === state.stkDocId) || null; }
+  function stkLocs() {
+    const m = {};
+    state.parts.forEach((p) => { const k = p.location || '（未分配）'; m[k] = (m[k] || 0) + 1; });
+    return locSort(Object.keys(m));
+  }
+  function stkBadge(s) {
+    return s === 'done' ? '<span class="badge ok">已完成</span>'
+      : s === 'void' ? '<span class="badge muted">已作废</span>'
+        : '<span class="badge warn">进行中</span>';
+  }
+  function stkProgress(d) {
+    const lines = d.lines || [];
+    const done = lines.filter((l) => l.actual != null).length;
+    return done + ' / ' + lines.length;
+  }
+  function stkDiffHtml(sys, actual) {
+    if (actual == null || actual === '') return '<span class="muted">—</span>';
+    const d = num(actual, 0) - num(sys, 0);
+    if (d > 0) return '<span style="color:var(--ok);font-weight:700">+' + d + '</span>';
+    if (d < 0) return '<span style="color:var(--danger);font-weight:700">' + d + '</span>';
+    return '<span class="muted">0</span>';
+  }
+
+  function renderStocktake() {
+    const c = $('#content');
+    if (!c) return;
+    const doc = stkDoc();
+    if (doc) { renderStocktakeDetail(doc); return; }
+
+    const all = state.stocktakes.slice().sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    const list = all.filter((d) => state.stkFilter === 'all' || d.status === state.stkFilter);
+    const locs = stkLocs();
+    const opts = ['<option value="*">全部库位（整库盘点）</option>']
+      .concat(locs.map((k) => '<option value="' + esc(k) + '">' + esc(k) + '（' + (state.parts.filter((p) => (p.location || '（未分配）') === k).length) + ' 项）</option>'));
+    c.innerHTML = `
+      <div class="panel">
+        <div class="panel-title">📋 新建盘点单</div>
+        <div class="stk-form">
+          <div class="field"><label>盘点库位</label><select id="stkLoc">${opts.join('')}</select></div>
+          <div class="field"><label>盘点人</label><input id="stkOp" placeholder="姓名" value="${esc(state.stkOp)}" /></div>
+          <div class="field"><label>备注（可选）</label><input id="stkNote" placeholder="如：月度盘点" /></div>
+          <button class="btn" onclick="stkCreateDoc()">建单并开始</button>
+        </div>
+        <div class="tip mt">建单时冻结该库位的系统库存快照；盘点期间出入库不影响本单。录入实盘数后经复核提交，才校正库存并留下盘点流水。</div>
+      </div>
+      <div class="panel mt">
+        <div class="panel-title">盘点单
+          <span class="stk-tabs">
+            <button class="btn sm ${state.stkFilter === 'doing' ? '' : 'ghost'}" onclick="stkFilter('doing')">进行中</button>
+            <button class="btn sm ${state.stkFilter === 'done' ? '' : 'ghost'}" onclick="stkFilter('done')">已完成</button>
+            <button class="btn sm ${state.stkFilter === 'void' ? '' : 'ghost'}" onclick="stkFilter('void')">已作废</button>
+            <button class="btn sm ${state.stkFilter === 'all' ? '' : 'ghost'}" onclick="stkFilter('all')">全部</button>
+          </span>
+        </div>
+        <div class="table-wrap"><table class="audit-table">
+          <thead><tr><th>单号</th><th>库位</th><th>盘点人</th><th>状态</th><th>进度</th><th>差异</th><th style="width:230px">操作</th></tr></thead>
+          <tbody>${list.length ? list.map((d) => {
+            const s = d.summary;
+            const diff = s ? (s.diffLines ? '盈 ' + s.plus + ' / 亏 ' + s.minus : '无差异') : '—';
+            return '<tr><td><b>' + esc(d.no) + '</b></td><td>' + esc(d.location === '*' ? '全部库位' : d.location) + '</td>' +
+              '<td>' + esc(d.operator || '—') + '</td><td>' + stkBadge(d.status) + '</td>' +
+              '<td>' + stkProgress(d) + '</td><td>' + diff + '</td><td>' +
+              (d.status === 'doing'
+                ? '<button class="btn sm" onclick="stkOpenDoc(' + d.id + ')">继续盘点</button> <button class="btn sm ghost" onclick="stkVoidDoc(' + d.id + ')">作废</button>'
+                : '<button class="btn sm ghost" onclick="stkOpenDoc(' + d.id + ')">查看</button> <button class="btn sm ghost" onclick="stkPrintDocById(' + d.id + ')">打印</button>') +
+              '</td></tr>';
+          }).join('') : '<tr><td colspan="7" class="empty">暂无该状态的盘点单</td></tr>'}</tbody>
+        </table></div>
+      </div>`;
+  }
+
+  function renderStocktakeDetail(doc) {
+    const lines = doc.lines || [];
+    const readonly = doc.status !== 'doing';
+    const diffLines = lines.filter((l) => l.actual != null && Number(l.diff) !== 0);
+    const plus = diffLines.filter((l) => Number(l.diff) > 0).reduce((s, l) => s + Number(l.diff), 0);
+    const minus = diffLines.filter((l) => Number(l.diff) < 0).reduce((s, l) => s - Number(l.diff), 0);
+    const rows = lines.map((l) => {
+      const d = l.actual == null ? null : num(l.actual, 0) - num(l.systemStock, 0);
+      return '<tr data-part="' + l.partId + '" data-code="' + esc(l.code) + '">' +
+        '<td><b>' + esc(l.code) + '</b></td><td>' + esc(l.name) + '</td><td>' + esc(l.spec) + '</td>' +
+        '<td>' + esc(doc.location === '*' ? (l.location || '—') : doc.location) + '</td>' +
+        '<td class="num">' + l.systemStock + '</td>' +
+        '<td><input id="stkIn-' + l.partId + '" class="audit-qty" type="number" min="0" step="any" value="' + (l.actual == null ? '' : l.actual) + '" ' +
+        'oninput="stkPreviewDiff(' + l.partId + ',' + l.systemStock + ',this.value)" onchange="stkSaveLine(' + l.partId + ',this)"' + (readonly ? ' disabled' : '') + ' /></td>' +
+        '<td id="stkDiff-' + l.partId + '">' + stkDiffHtml(l.systemStock, l.actual) + '</td></tr>';
+    }).join('');
+    $('#content').innerHTML = `
+      <div class="panel">
+        <div class="panel-title">盘点单 ${esc(doc.no)} ${stkBadge(doc.status)}
+          <button class="btn sm ghost" style="float:right" onclick="stkBackToList()">← 返回列表</button>
+        </div>
+        <div class="stk-meta">
+          <span>库位：<b>${esc(doc.location === '*' ? '全部库位' : doc.location)}</b></span>
+          <span>盘点人：<b>${esc(doc.operator || '—')}</b></span>
+          <span>建单时间：<b>${fmtTime(doc.createdAt)}</b></span>
+          <span id="stkProgress">已盘：<b>${stkProgress(doc)}</b></span>
+          ${doc.note ? '<span>备注：' + esc(doc.note) + '</span>' : ''}
+        </div>
+        <div class="stk-form">
+          <input id="stkScan" placeholder="扫码 / 输入编号定位到明细行" autocomplete="off" ${readonly ? 'disabled' : ''}
+            onkeydown="if (event.key === 'Enter') { event.preventDefault(); stkScanCode(); }" />
+          <button class="btn ghost" onclick="stkExportTemplate()">📤 导出盘点表</button>
+          <button class="btn ghost" onclick="stkImportCSV()" ${readonly ? 'disabled' : ''}>📥 导回实盘数</button>
+          <input type="file" id="stkFile" accept=".csv,text/csv" hidden onchange="stkImportCSVFile(this)" />
+          <button class="btn ghost" onclick="stkPrintDoc()">🖨 打印盘点表</button>
+          ${readonly ? '' : '<button class="btn" onclick="stkSubmitDoc()">✅ 提交复核</button>'}
+        </div>
+        <div class="tip mt">差异：绿色为盘盈、红色为盘亏；每个明细行的实盘数在修改后自动保存。未录入的行提交时按系统库存保留、不写流水。</div>
+      </div>
+      <div class="panel mt">
+        <div class="panel-title sm">盘点明细（共 ${lines.length} 项）${diffLines.length ? ' · 差异 ' + diffLines.length + ' 项（盈 ' + plus + ' / 亏 ' + minus + '）' : ''}</div>
+        <div class="table-wrap"><table class="audit-table stk-table">
+          <thead><tr><th>编号</th><th>名称</th><th>规格</th><th>库位</th><th>系统库存</th><th>实盘数</th><th>差异</th></tr></thead>
+          <tbody>${rows || '<tr><td colspan="7" class="empty">本单没有明细</td></tr>'}</tbody>
+        </table></div>
+      </div>`;
+  }
+
+  window.stkFilter = function (v) { state.stkFilter = v; renderStocktake(); };
+  window.stkBackToList = function () { state.stkDocId = 0; renderStocktake(); };
+  window.stkOpenDoc = function (id) { state.stkDocId = Number(id); renderStocktake(); };
+  window.stkCreateDoc = function () {
+    const location = $('#stkLoc') ? $('#stkLoc').value : '*';
+    const operator = ($('#stkOp') ? $('#stkOp').value : '').trim();
+    if (!operator) { toast('请填写盘点人', 'err'); return; }
+    state.stkOp = operator;
+    const note = ($('#stkNote') ? $('#stkNote').value : '').trim();
+    DB.createStocktake({ location: location, operator: operator, note: note }).then(async (doc) => {
+      await reloadAll();
+      state.stkDocId = doc.id;
+      renderStocktake();
+      toast('已建单 ' + doc.no + '，共 ' + doc.lines.length + ' 项', 'ok');
+    }).catch((e) => toast(e.message, 'err'));
+  };
+  window.stkPreviewDiff = function (partId, sys, value) {
+    const td = $('#stkDiff-' + partId);
+    if (td) td.innerHTML = stkDiffHtml(sys, value === '' ? null : value);
+  };
+  window.stkSaveLine = function (partId, el) {
+    const doc = stkDoc();
+    if (!doc || doc.status !== 'doing') return;
+    const raw = el ? String(el.value).trim() : '';
+    if (raw === '') { toast('实盘数为空未保存；盘为 0 请填 0', 'err'); return; }
+    const qty = num(raw, NaN);
+    if (!isFinite(qty) || qty < 0) { toast('实盘数必须是非负数字', 'err'); return; }
+    DB.saveStocktakeActual({ id: doc.id, partId: partId, quantity: qty, operator: doc.operator })
+      .then(async () => {
+        await reloadAll();
+        const d2 = stkDoc();
+        const td = $('#stkDiff-' + partId);
+        if (td && d2) {
+          const line = d2.lines.find((l) => l.partId === partId);
+          if (line) td.innerHTML = stkDiffHtml(line.systemStock, line.actual);
+        }
+        const p = $('#stkProgress');
+        if (p && d2) p.innerHTML = '已盘：<b>' + stkProgress(d2) + '</b>';
+      }).catch((e) => toast(e.message, 'err'));
+  };
+  window.stkScanCode = function () {
+    const el = $('#stkScan');
+    const doc = stkDoc();
+    if (!el || !doc) return;
+    const kw = el.value.trim();
+    if (!kw) return;
+    const hit = ScanCore.findPart(doc.lines, kw) || doc.lines.find((l) =>
+      String(l.code).indexOf(kw) >= 0 || String(l.name).indexOf(kw) >= 0);
+    el.value = '';
+    if (!hit) { toast('本单中没有「' + kw + '」', 'err'); return; }
+    const row = $('#content tr[data-part="' + hit.partId + '"]');
+    if (row && row.scrollIntoView) row.scrollIntoView({ block: 'center' });
+    const inp = $('#stkIn-' + hit.partId);
+    if (inp && !inp.disabled) { inp.focus(); inp.select(); }
+    toast('已定位：' + hit.code + ' ' + hit.name, 'ok');
+  };
+  window.stkSubmitDoc = function () {
+    const doc = stkDoc();
+    if (!doc || doc.status !== 'doing') return;
+    const miss = (doc.lines || []).filter((l) => l.actual == null);
+    let msg = '确认提交盘点单 ' + doc.no + '？提交后校正库存且不可撤销。';
+    if (miss.length) msg = '还有 ' + miss.length + ' 项未录入实盘（将按系统库存保留、不写流水）。\n\n' + msg;
+    if (!window.confirm(msg)) return;
+    const reviewer = window.prompt('复核人（可留空）：', '');
+    if (reviewer === null) return;
+    DB.submitStocktake({ id: doc.id, operator: doc.operator, reviewer: reviewer }).then(async (r) => {
+      await reloadAll();
+      state.stkDocId = 0;
+      renderStocktake();
+      toast(doc.no + ' 已提交：盘盈 ' + r.summary.plus + ' / 盘亏 ' + r.summary.minus, 'ok');
+    }).catch((e) => toast(e.message, 'err'));
+  };
+  window.stkVoidDoc = function (id) {
+    if (!window.confirm('确认作废这张盘点单？作废后不可恢复。')) return;
+    DB.voidStocktake({ id: Number(id), operator: state.stkOp }).then(async () => {
+      await reloadAll();
+      renderStocktake();
+      toast('盘点单已作废', 'ok');
+    }).catch((e) => toast(e.message, 'err'));
+  };
+
+  /* ---- 盘点表 CSV 导出 / 导回（补齐旧版「只能导出、无法导回」的断点） ---- */
+  const STK_CSV_HEADERS = ['编号', '名称', '规格', '库位', '系统库存', '实盘数'];
+  window.stkExportTemplate = function () {
+    const doc = stkDoc();
+    if (!doc) return;
+    const rows = (doc.lines || []).map((l) => [l.code, l.name, l.spec, doc.location === '*' ? '' : doc.location, l.systemStock, l.actual == null ? '' : l.actual]);
+    download('盘点表_' + doc.no + '.csv', toCSV(STK_CSV_HEADERS, rows), 'text/csv;charset=utf-8');
+    toast('已导出 ' + rows.length + ' 行，填好「实盘数」后可导回', 'ok');
+  };
+  window.stkImportCSV = function () {
+    const f = $('#stkFile');
+    if (f) f.click();
+  };
+  window.stkImportCSVFile = function (input) {
+    const file = input && input.files && input.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = async function () {
+      const doc = stkDoc();
+      if (!doc || doc.status !== 'doing') { toast('盘点单已归档，不能导回', 'err'); return; }
+      const rows = parseCSV(String(reader.result || ''));
+      if (rows.length < 2) { toast('CSV 没有数据行', 'err'); return; }
+      const head = rows[0].map((h) => String(h).trim());
+      const iCode = head.indexOf('编号');
+      const iQty = head.indexOf('实盘数');
+      if (iCode < 0 || iQty < 0) { toast('CSV 必须包含「编号」与「实盘数」两列', 'err'); return; }
+      const byCode = {};
+      (doc.lines || []).forEach((l) => { byCode[String(l.code).toLowerCase()] = l; });
+      let n = 0, skip = 0;
+      for (let i = 1; i < rows.length; i++) {
+        const r = rows[i];
+        const line = byCode[String(r[iCode] || '').trim().toLowerCase()];
+        const raw = String(r[iQty] || '').trim();
+        const qty = raw === '' ? NaN : num(raw, NaN);
+        if (!line || !isFinite(qty) || qty < 0) { skip++; continue; }
+        try {
+          await DB.saveStocktakeActual({ id: doc.id, partId: line.partId, quantity: qty, operator: doc.operator });
+          n++;
+        } catch (e) { skip++; }
+      }
+      await reloadAll();
+      renderStocktake();
+      toast('导回 ' + n + ' 行' + (skip ? '，跳过 ' + skip + ' 行' : ''), 'ok');
+      input.value = '';
+    };
+    reader.readAsText(file, 'utf-8');
+  };
+
+  /* ---- 打印盘点表（含签字栏） ---- */
+  function stkPrintWindow(doc) {
+    const rows = (doc.lines || []).map((l) =>
+      '<tr><td>' + esc(l.code) + '</td><td>' + esc(l.name) + '</td><td>' + esc(l.spec) + '</td>' +
+      '<td class="num">' + l.systemStock + '</td><td class="num">' + (l.actual == null ? '＿＿' : l.actual) + '</td>' +
+      '<td class="num">' + (l.actual == null ? '' : (Number(l.diff) > 0 ? '+' : '') + l.diff) + '</td></tr>').join('');
+    const html = `<!DOCTYPE html><html><head><meta charset="UTF-8"><title>盘点表 ${esc(doc.no)}</title>
+      <style>
+        @page { size: A4; margin: 16mm; }
+        * { box-sizing: border-box; }
+        body { font-family: "Microsoft YaHei", "SimHei", sans-serif; font-size: 13px; color: #000; margin: 0; }
+        h1 { text-align: center; font-size: 20px; margin: 0 0 6px; letter-spacing: 2px; }
+        .sub { text-align: center; color: #333; margin-bottom: 14px; }
+        .sub b { border-bottom: 1px solid #333; padding: 0 8px; }
+        table { width: 100%; border-collapse: collapse; }
+        th, td { border: 1px solid #333; padding: 7px 9px; text-align: left; }
+        th { background: #e8e8e8; text-align: center; }
+        td.num { text-align: center; width: 78px; }
+        .foot { margin-top: 38px; display: flex; justify-content: space-between; font-size: 13px; }
+        .foot span { border-top: 1px solid #333; padding-top: 4px; min-width: 160px; text-align: center; }
+      </style></head><body>
+      <h1>备件盘点表</h1>
+      <div class="sub">单号：<b>${esc(doc.no)}</b>　|　库位：<b>${esc(doc.location === '*' ? '全部库位' : doc.location)}</b>　|　盘点人：<b>${esc(doc.operator || '＿＿＿＿')}</b></div>
+      <table><thead><tr><th>编号</th><th>名称</th><th>规格</th><th>系统库存</th><th>实盘数</th><th>差异</th></tr></thead><tbody>${rows}</tbody></table>
+      <div class="foot"><span>盘点人签字：</span><span>复核人签字：</span><span>日期：</span></div>
+      <script>window.onload = function () { setTimeout(function () { window.print(); }, 300); };<\/script>
+      </body></html>`;
+    const w = window.open('', '_blank');
+    if (!w) { toast('打印窗口被拦截，请允许弹出窗口', 'err'); return; }
+    w.document.open(); w.document.write(html); w.document.close();
+  }
+  window.stkPrintDoc = function () { const d = stkDoc(); if (d) stkPrintWindow(d); };
+  window.stkPrintDocById = function (id) {
+    const d = state.stocktakes.find((x) => x.id === Number(id));
+    if (d) stkPrintWindow(d);
+  };
+  window.renderStocktake = renderStocktake;
 
   // 暴露给内联 onclick 的少量函数
   window.renderManualAudit = renderManualAudit;

@@ -37,7 +37,7 @@ function createWindow() {
     height: 820,
     minWidth: 1024,
     minHeight: 700,
-    title: '备件仓库管理系统 v3.0.7',
+    title: '备件仓库管理系统 v3.0.8',
     backgroundColor: '#f1f5f9',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -88,6 +88,11 @@ const handlers = {
   'db-setMeta': (e, p) => store.setMeta(p.key, p.value),
   'db-getLocationAudits': () => store.getLocationAudits(),
   'db-saveLocationAudit': (e, audit) => store.saveLocationAudit(audit),
+  /* 盘点单（v3.0.8）：建单快照 / 逐行录入 / 原子提交 / 作废 */
+  'stocktake-create': (e, p) => store.createStocktake(p && p.location, p && p.operator, p && p.note),
+  'stocktake-actual': (e, p) => store.saveStocktakeActual(p.id, p.partId, p.quantity, p.operator),
+  'stocktake-submit': (e, p) => store.submitStocktake(p.id, p.operator, p.reviewer),
+  'stocktake-void': (e, p) => store.voidStocktake(p.id, p.operator),
   /* PDA 移动端：状态查询、修改 PIN、重启服务 */
   'mobile-status': () => mobileServer.status(),
   /* 兼容两种调用：旧版标量 pin（改 PDA PIN）/ 新版 { pin, scope }（scope='desktop' 改网页版 PIN） */

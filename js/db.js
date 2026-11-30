@@ -10,7 +10,7 @@
  * app.js 无需修改。
  * ============================================================ */
 const DB = (function () {
-  const APP_VERSION = '3.0.7';
+  const APP_VERSION = '3.0.8';
   // Electron 运行时，preload.js 会通过 contextBridge 注入 window.api
   const electronApi = (typeof window !== 'undefined' && window.api) ? window.api : null;
 
@@ -36,6 +36,10 @@ const DB = (function () {
       updatePart: (part) => invoke('db-updatePart', part),
       getMeta: (key) => invoke('db-getMeta', key),
       setMeta: (key, value) => invoke('db-setMeta', { key, value }),
+      createStocktake: (p) => invoke('stocktake-create', p),
+      saveStocktakeActual: (p) => invoke('stocktake-actual', p),
+      submitStocktake: (p) => invoke('stocktake-submit', p),
+      voidStocktake: (p) => invoke('stocktake-void', p),
       currentBackend: () => 'electron-file'
     };
   }
@@ -44,7 +48,7 @@ const DB = (function () {
    * 浏览器模式（保留 1.0 逻辑）：IndexedDB 优先，localStorage 降级
    * ============================================================ */
   const IDB_NAME = 'spms_db';
-  const IDB_VERSION = 1;
+  const IDB_VERSION = 2; // v3.0.8：新增 stocktakes 对象仓库
   let backend = null;          // 'idb' | 'ls'
   let idbDB = null;
 
@@ -83,6 +87,9 @@ const DB = (function () {
             }
             if (!d.objectStoreNames.contains('locationAudits')) {
               d.createObjectStore('locationAudits', { keyPath: 'id', autoIncrement: true });
+            }
+            if (!d.objectStoreNames.contains('stocktakes')) {
+              d.createObjectStore('stocktakes', { keyPath: 'id', autoIncrement: true });
             }
           };
           req.onsuccess = (e) => { idbDB = e.target.result; resolve(); };
@@ -249,6 +256,94 @@ const DB = (function () {
     ? reqToPromise(idbStore('locationAudits', 'readwrite').add(audit))
     : Promise.resolve(lsAdd('locationAudits', audit));
 
+  /* ---------------- 盘点单（浏览器模式降级实现） ----------------
+   * Electron / 电脑网页版都走主进程 store.js 的原子版本；
+   * 这里保证「直接双击 index.html」时盘点功能也可用（非原子，但单用户场景够用）。 */
+  async function createStocktake(p) {
+    p = p || {};
+    const list = await getAll('stocktakes');
+    const parts = await getAll('parts');
+    const key = String(p.location || '').trim() || '*';
+    const chosen = (key === '*' ? parts : parts.filter((x) => (x.location || '（未分配）') === key))
+      .slice().sort((a, b) => String(a.code).localeCompare(String(b.code), 'zh-Hans-CN', { numeric: true }));
+    if (!chosen.length) throw new Error('该库位没有备品，无法建单');
+    const d = new Date();
+    const day = String(d.getFullYear()) + String(d.getMonth() + 1).padStart(2, '0') + String(d.getDate()).padStart(2, '0');
+    const prefix = 'PD-' + day + '-';
+    let max = 0;
+    list.forEach((s) => {
+      const n = parseInt(String(s.no || '').slice(prefix.length), 10);
+      if (String(s.no || '').indexOf(prefix) === 0 && isFinite(n) && n > max) max = n;
+    });
+    const doc = {
+      no: prefix + String(max + 1).padStart(3, '0'), location: key,
+      operator: String(p.operator || '').trim(), note: String(p.note || '').trim(),
+      status: 'doing', createdAt: Date.now(), submittedAt: 0, reviewer: '',
+      lines: chosen.map((x) => ({
+        partId: x.id, code: x.code, name: x.name, spec: x.spec || '', unit: x.unit || '',
+        systemStock: Number(x.stock) || 0, actual: null, diff: null, checkedAt: 0
+      }))
+    };
+    doc.id = await add('stocktakes', doc);
+    await put('stocktakes', doc);
+    return doc;
+  }
+  async function saveStocktakeActual(p) {
+    const doc = await get('stocktakes', p.id);
+    if (!doc || doc.status !== 'doing') throw new Error('盘点单不存在或已归档');
+    const line = doc.lines.find((l) => l.partId === Number(p.partId));
+    if (!line) throw new Error('备品不在本盘点单内');
+    const v = Number(p.quantity);
+    if (!isFinite(v) || v < 0) throw new Error('实盘数量必须是非负数字');
+    line.actual = v; line.diff = v - Number(line.systemStock); line.checkedAt = Date.now();
+    if (p.operator) doc.operator = String(p.operator).trim();
+    doc.updatedAt = Date.now();
+    await put('stocktakes', doc);
+    return { ok: true, no: doc.no, line: line };
+  }
+  async function submitStocktake(p) {
+    const doc = await get('stocktakes', p.id);
+    if (!doc || doc.status !== 'doing') throw new Error('盘点单不存在或已归档');
+    const parts = await getAll('parts');
+    const time = Date.now();
+    const missing = [];
+    let plus = 0, minus = 0, diffLines = 0, counted = 0;
+    for (const line of doc.lines) {
+      if (line.actual == null) { missing.push(line.code); continue; }
+      counted++;
+      const part = parts.find((x) => x.id === line.partId);
+      if (part) {
+        part.stock = Number(line.actual);
+        await updatePart(part);
+      }
+      const diff = Number(line.diff || 0);
+      if (!diff) continue;
+      diffLines++;
+      if (diff > 0) plus += diff; else minus += -diff;
+      /* 直接写流水，不走 addTransaction（它只认 in/out，check 会被当成出库再改一次库存） */
+      await add('transactions', {
+        type: 'check', partId: line.partId, partCode: line.code, partName: line.name,
+        quantity: diff, operator: String(p.operator || doc.operator || ''), operatorNo: '',
+        counterparty: '', time: time, createdAt: time,
+        remark: '盘点校正 · ' + doc.no + ' · 系统 ' + line.systemStock + ' → 实盘 ' + line.actual,
+        stocktakeId: doc.id, stocktakeNo: doc.no
+      });
+    }
+    doc.status = 'done'; doc.submittedAt = time;
+    doc.operator = String(p.operator || doc.operator || '').trim();
+    doc.reviewer = String(p.reviewer || '').trim();
+    doc.summary = { lines: doc.lines.length, counted: counted, diffLines: diffLines, plus: plus, minus: minus, missing: missing };
+    await put('stocktakes', doc);
+    return { ok: true, id: doc.id, no: doc.no, summary: doc.summary };
+  }
+  async function voidStocktake(p) {
+    const doc = await get('stocktakes', p.id);
+    if (!doc || doc.status !== 'doing') throw new Error('只有进行中的盘点单可以作废');
+    doc.status = 'void'; doc.voidedAt = Date.now(); doc.voidOperator = String(p.operator || '').trim();
+    await put('stocktakes', doc);
+    return { ok: true, id: doc.id, no: doc.no };
+  }
+
   async function addPart(part) {
     part.createdAt = Date.now();
     part.updatedAt = Date.now();
@@ -267,6 +362,7 @@ const DB = (function () {
     getByIndex, getByRange, addTransaction, addPart, updatePart,
     getMeta, setMeta,
     getLocationAudits, saveLocationAudit,
+    createStocktake, saveStocktakeActual, submitStocktake, voidStocktake,
     currentBackend: () => backend
   };
 })();

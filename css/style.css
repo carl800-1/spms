@@ -340,6 +340,20 @@ tbody tr.res-row:hover { background: var(--primary-soft, #eef4ff); }
 .audit-qty { border: 1px solid var(--border); border-radius: 4px; padding: 4px 6px; font-size: 13px; }
 .audit-header { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
 
+/* ---------- 备件盘点单（v3.0.8） ---------- */
+.stk-form { display: flex; align-items: flex-end; gap: 12px; flex-wrap: wrap; margin-top: 12px; }
+.stk-form .field { min-width: 180px; }
+.stk-form .field:first-child { min-width: 240px; }
+.stk-form input:not([type=file]), .stk-form select {
+  border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; font-size: 14px; min-width: 180px;
+}
+.stk-form > input:not([type=file]) { flex: 1 1 260px; }
+.stk-tabs { float: right; display: inline-flex; gap: 6px; }
+.stk-meta { display: flex; gap: 22px; flex-wrap: wrap; color: var(--muted); margin-top: 10px; font-size: 13px; }
+.stk-meta b { color: var(--text); }
+.stk-table td.num, .stk-table th.num { text-align: center; }
+.stk-table .audit-qty { width: 96px; text-align: center; }
+
 /* ---------- 二维码 / 标签 / 扫描 / 盘点 ---------- */
 .qr-block { display: flex; gap: 20px; align-items: center; flex-wrap: wrap; }
 .qr-canvas { width: 200px; height: 200px; border: 1px solid var(--border); border-radius: 8px; background: #fff; image-rendering: pixelated; }

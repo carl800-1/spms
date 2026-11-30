@@ -8,7 +8,7 @@ const fs = require('fs');
 const path = require('path');
 
 let DATA_DIR = null;
-let data = { parts: [], transactions: [], meta: {} };
+let data = { parts: [], transactions: [], meta: {}, locationAudits: [], stocktakes: [] };
 let loaded = false;
 let seq = 1;
 
@@ -23,17 +23,20 @@ function load() {
   try {
     const raw = fs.readFileSync(file(), 'utf8');
     const j = JSON.parse(raw);
-    data = { parts: j.parts || [], transactions: j.transactions || [], meta: j.meta || {}, locationAudits: j.locationAudits || [] };
+    data = { parts: j.parts || [], transactions: j.transactions || [], meta: j.meta || {}, locationAudits: j.locationAudits || [], stocktakes: j.stocktakes || [] };
     let maxId = 0;
     data.parts.concat(data.transactions).forEach((x) => { if (x && x.id > maxId) maxId = x.id; });
     if (j.locationAudits && j.locationAudits.length) {
       j.locationAudits.forEach((a) => { if (a && a.id > maxId) maxId = a.id; });
     }
+    if (data.stocktakes.length) {
+      data.stocktakes.forEach((s) => { if (s && s.id > maxId) maxId = s.id; });
+    }
     seq = maxId + 1;
     if (migrateCodes()) save(); // 一次性迁移旧编号 → 4 位纯数字并落盘
     if (migrateLocations()) save(); // 一次性迁移库位 → 连续编号（v2.28）
   } catch (e) {
-    data = { parts: [], transactions: [], meta: {}, locationAudits: [] };
+    data = { parts: [], transactions: [], meta: {}, locationAudits: [], stocktakes: [] };
   }
   loaded = true;
 }
@@ -203,6 +206,117 @@ function updatePart(part) {
 function getMeta(key) { load(); return data.meta[key] != null ? data.meta[key] : null; }
 function setMeta(key, value) { load(); data.meta[key] = value; save(); }
 
+/* ============================================================
+ * 盘点单（v3.0.8）
+ * 一次盘点 = 一张单。建单时冻结该库位下所有备件的系统库存快照，
+ * 录入只改单据明细（不碰 parts.stock），提交时原子校正库存 + 写 check 流水 + 归档。
+ * 桌面 exe / 电脑网页版 / PDA 共用同一份数据，同一张单可跨端续盘。
+ * ============================================================ */
+function stocktakeNo() {
+  const d = new Date();
+  const day = String(d.getFullYear()) + String(d.getMonth() + 1).padStart(2, '0') + String(d.getDate()).padStart(2, '0');
+  const prefix = 'PD-' + day + '-';
+  let max = 0;
+  data.stocktakes.forEach((s) => {
+    if (!s || !s.no || String(s.no).indexOf(prefix) !== 0) return;
+    const n = parseInt(String(s.no).slice(prefix.length), 10);
+    if (isFinite(n) && n > max) max = n;
+  });
+  return prefix + String(max + 1).padStart(3, '0');
+}
+function createStocktake(location, operator, note) {
+  load();
+  const key = String(location == null ? '' : location).trim() || '*';
+  const parts = key === '*'
+    ? data.parts.slice()
+    : data.parts.filter((p) => (p.location || '（未分配）') === key);
+  if (!parts.length) throw Object.assign(new Error('该库位没有备品，无法建单'), { status: 400 });
+  parts.sort((a, b) => String(a.code).localeCompare(String(b.code), 'zh-Hans-CN', { numeric: true }));
+  const doc = {
+    id: nextId(), no: stocktakeNo(), location: key,
+    operator: String(operator || '').trim(), note: String(note || '').trim(),
+    status: 'doing', createdAt: Date.now(), submittedAt: 0, reviewer: '',
+    lines: parts.map((p) => ({
+      partId: p.id, code: p.code, name: p.name, spec: p.spec || '', unit: p.unit || '',
+      systemStock: Number(p.stock) || 0, actual: null, diff: null, checkedAt: 0
+    }))
+  };
+  data.stocktakes.push(doc);
+  save();
+  return doc;
+}
+function getStocktake(id) {
+  load();
+  return data.stocktakes.find((s) => s.id === Number(id)) || null;
+}
+function saveStocktakeActual(id, partId, qty, operator) {
+  load();
+  const doc = data.stocktakes.find((s) => s.id === Number(id));
+  if (!doc) throw Object.assign(new Error('盘点单不存在'), { status: 404 });
+  if (doc.status !== 'doing') throw Object.assign(new Error('盘点单已归档，不能修改'), { status: 409 });
+  const line = doc.lines.find((l) => l.partId === Number(partId));
+  if (!line) throw Object.assign(new Error('备品不在本盘点单内'), { status: 400 });
+  const v = Number(qty);
+  if (!isFinite(v) || v < 0) throw Object.assign(new Error('实盘数量必须是非负数字'), { status: 400 });
+  line.actual = v;
+  line.diff = v - Number(line.systemStock);
+  line.checkedAt = Date.now();
+  if (operator) doc.operator = String(operator).trim();
+  doc.updatedAt = Date.now();
+  save();
+  return { ok: true, no: doc.no, line: line };
+}
+/* 原子提交：整单一次落盘，避免逐条校正造成中间态 / 多份脏数据 */
+function submitStocktake(id, operator, reviewer) {
+  load();
+  const doc = data.stocktakes.find((s) => s.id === Number(id));
+  if (!doc) throw Object.assign(new Error('盘点单不存在'), { status: 404 });
+  if (doc.status !== 'doing') throw Object.assign(new Error('盘点单已归档，不能重复提交'), { status: 409 });
+  const time = Date.now();
+  const missing = [];
+  let plus = 0, minus = 0, diffLines = 0, counted = 0;
+  (doc.lines || []).forEach((line) => {
+    if (line.actual == null) { missing.push(line.code); return; } // 未盘行保持系统库存，不写流水
+    counted++;
+    const part = data.parts.find((p) => p.id === line.partId);
+    if (part) { part.stock = Number(line.actual); part.updatedAt = time; }
+    const diff = Number(line.diff || 0);
+    line.diff = diff;
+    line.checkedAt = line.checkedAt || time;
+    if (!diff) return;
+    diffLines++;
+    if (diff > 0) plus += diff; else minus += -diff;
+    data.transactions.push({
+      id: nextId(), type: 'check', partId: line.partId, partCode: line.code, partName: line.name,
+      quantity: diff, operator: String(operator || doc.operator || '').trim(), operatorNo: '',
+      counterparty: '', time: time, createdAt: time,
+      remark: '盘点校正 · ' + doc.no + ' · 系统 ' + line.systemStock + ' → 实盘 ' + line.actual,
+      stocktakeId: doc.id, stocktakeNo: doc.no
+    });
+  });
+  doc.status = 'done';
+  doc.submittedAt = time;
+  doc.operator = String(operator || doc.operator || '').trim();
+  doc.reviewer = String(reviewer || '').trim();
+  doc.summary = {
+    lines: (doc.lines || []).length, counted: counted, diffLines: diffLines,
+    plus: plus, minus: minus, missing: missing
+  };
+  save();
+  return { ok: true, id: doc.id, no: doc.no, summary: doc.summary };
+}
+function voidStocktake(id, operator) {
+  load();
+  const doc = data.stocktakes.find((s) => s.id === Number(id));
+  if (!doc) throw Object.assign(new Error('盘点单不存在'), { status: 404 });
+  if (doc.status !== 'doing') throw Object.assign(new Error('只有进行中的盘点单可以作废'), { status: 409 });
+  doc.status = 'void';
+  doc.voidedAt = Date.now();
+  doc.voidOperator = String(operator || '').trim();
+  save();
+  return { ok: true, id: doc.id, no: doc.no };
+}
+
 /* 库位盘点记录 */
 function getLocationAudits() { load(); return data.locationAudits || []; }
 function saveLocationAudit(audit) {
@@ -218,5 +332,6 @@ function saveLocationAudit(audit) {
 module.exports = {
   setDataDir, open, getAll, get, add, put, del, clear, count,
   getByIndex, getByRange, addTransaction, addPart, updatePart, getMeta, setMeta,
-  getLocationAudits, saveLocationAudit, migrateLocations
+  getLocationAudits, saveLocationAudit, migrateLocations,
+  createStocktake, getStocktake, saveStocktakeActual, submitStocktake, voidStocktake
 };
